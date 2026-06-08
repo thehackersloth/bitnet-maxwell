@@ -1,0 +1,13 @@
+*.so
+*.pyc
+__pycache__/
+*.pt
+*.safetensors
+*.gguf
+.venv/
+.idea/
+.vscode/
+*.swp
+build/
+dist/
+*.egg-info/

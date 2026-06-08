@@ -1,0 +1,538 @@
+# Copyright (c) Facebook, Inc. and its affiliates. All rights reserved.
+#
+# This source code is licensed under the BSD license found in the
+# LICENSE file in the root directory of this source tree.
+
+from dataclasses import dataclass
+from typing import Optional, Tuple, Union
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from xformers.ops import fmha, rope_padded
+from xformers.ops.fmha.attn_bias import (
+    BlockDiagonalCausalWithOffsetPaddedKeysMask as AttnBias,
+)
+
+# Maxwell port: xformers' RMSNorm requires Triton which has no sm_5.2 backend.
+# Pure-torch RMSNorm runs ~10-20% slower than Triton on modern GPUs but works
+# on every CUDA arch including Maxwell.
+class RMSNorm(torch.nn.Module):
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = torch.nn.Parameter(torch.ones(dim))
+    def forward(self, x):
+        orig_dtype = x.dtype
+        x = x.float()
+        var = x.pow(2).mean(-1, keepdim=True)
+        x = x * torch.rsqrt(var + self.eps)
+        return (self.weight * x).to(orig_dtype)
+
+import ctypes
+bitnet_lib = ctypes.CDLL('bitnet_kernels_maxwell/libbitnet.so')
+
+def bitnet_int8xint2_linear(input0, input1, s, ws):
+    out_shape = list(input0.shape)
+    out_shape[-1] = input1.shape[0]
+
+    stream = torch.cuda.current_stream()
+
+    M = input0.shape[0]
+    if len(out_shape) == 3:
+        M *= input0.shape[1]
+    N = input1.shape[0]
+    K = input1.shape[1] * 4
+
+    ret = torch.zeros(*out_shape, dtype=torch.float16, device=input0.device)
+
+    # Maxwell port: kernel only has M=1 templates. For prefill (M>1) loop per-row.
+    # Without this, the kernel hits the else-branch in bitnet_kernels.cu and
+    # returns zeros — every layer becomes identity → degenerate output.
+    if M == 1:
+        bitnet_lib.bitlinear_int8xint2(
+            ctypes.c_void_p(input0.data_ptr()), ctypes.c_void_p(input1.data_ptr()),
+            ctypes.c_void_p(ret.data_ptr()),
+            ctypes.c_void_p(s.data_ptr()), ctypes.c_void_p(ws.data_ptr()),
+            ctypes.c_int(M), ctypes.c_int(N), ctypes.c_int(K),
+            ctypes.c_void_p(stream.cuda_stream),
+        )
+        return ret
+
+    # Flatten everything to [M, *] for per-row dispatch
+    in_flat = input0.reshape(M, -1).contiguous()
+    out_flat = ret.reshape(M, N)
+    # s shape can be [M, 1] (per-row) or [1] (single scale)
+    s_flat = s.reshape(-1).contiguous()
+    one_s = (s_flat.numel() == 1)
+    for m in range(M):
+        in_row = in_flat[m:m+1].contiguous()
+        s_row = s_flat if one_s else s_flat[m:m+1].contiguous()
+        out_row = torch.zeros(1, N, dtype=torch.float16, device=input0.device)
+        bitnet_lib.bitlinear_int8xint2(
+            ctypes.c_void_p(in_row.data_ptr()), ctypes.c_void_p(input1.data_ptr()),
+            ctypes.c_void_p(out_row.data_ptr()),
+            ctypes.c_void_p(s_row.data_ptr()), ctypes.c_void_p(ws.data_ptr()),
+            ctypes.c_int(1), ctypes.c_int(N), ctypes.c_int(K),
+            ctypes.c_void_p(stream.cuda_stream),
+        )
+        out_flat[m] = out_row[0]
+    return ret
+
+@dataclass
+class ModelArgs:
+    dim: int = 2560
+    n_layers: int = 30
+    n_heads: int = 20
+    n_kv_heads: int = 5
+    vocab_size: int = 128256
+    ffn_dim: int = 6912
+    norm_eps: float = 1e-5
+    rope_theta: float = 500000.0
+    use_kernel: bool = False
+
+
+LayerCache = Tuple[torch.Tensor, torch.Tensor]
+
+class BitLinearKernel(nn.Module):
+    in_features: int
+    out_features: int
+    weight: torch.Tensor
+    weight_scale: torch.Tensor
+
+    def __init__(self, in_features: int, out_features: int, bias: bool = False):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+
+        self.weight = torch.nn.Parameter(torch.zeros(out_features, in_features//4, dtype=torch.int8), requires_grad=False)
+        self.weight_scale = torch.nn.Parameter(torch.zeros(4, dtype=torch.float16), requires_grad=False)
+
+    # @torch.compile  # Maxwell: triton needs Volta+, run eager
+    def quant_input(self, input):
+        s = 127 / input.abs().max(dim=-1, keepdim=True).values.clamp_(min=1e-5)
+        return (input * s).round().clamp(-128, 127).to(torch.int8), s
+
+    def forward(self, input):
+        input, s = self.quant_input(input)
+        return bitnet_int8xint2_linear(input, self.weight, s, self.weight_scale)
+
+class BitLinear(nn.Linear):
+    # @torch.compile  # Maxwell: triton needs Volta+, run eager
+    def quant_input(self, input):
+        s = 127 / input.abs().max(dim=-1, keepdim=True).values.clamp_(min=1e-5)
+        return (input * s).round().clamp(-128, 127) / s
+
+    def forward(self, input):
+        input = self.quant_input(input)
+        return F.linear(input, self.weight)
+
+class Attention(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        head_dim: int,
+        n_heads: int,
+        n_kv_heads: int,
+        rope_theta: float,
+        norm_eps: float,
+        use_kernel: bool,
+    ):
+        super().__init__()
+
+        self.head_dim = head_dim
+        self.rope_theta = rope_theta
+
+        self.n_local_heads = n_heads
+        self.n_local_kv_heads = n_kv_heads
+
+        Linear = BitLinearKernel if use_kernel else BitLinear
+
+        self.wqkv = Linear(
+            dim,
+            (self.n_local_heads + 2 * self.n_local_kv_heads) * head_dim,
+            bias=False,
+        )
+        self.wo = Linear(
+            self.n_local_heads * head_dim,
+            dim,
+            bias=False,
+        )
+
+        self.attn_sub_norm = RMSNorm(dim, norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cache: LayerCache,
+        attn_bias: AttnBias,
+    ) -> torch.Tensor:
+
+        xqkv = self.wqkv(x)
+        xq = xqkv[:, : (self.n_local_heads * self.head_dim)]
+        xkv = xqkv[:, (self.n_local_heads * self.head_dim) :]
+        xk, xv = xkv.chunk(2, 1)
+
+        output_shape = xq.shape
+        heads_per_group = self.n_local_heads // self.n_local_kv_heads
+        xq = xq.view(
+            1, xq.shape[0], self.n_local_kv_heads, heads_per_group, self.head_dim
+        )
+        xk = xk.view(1, xk.shape[0], self.n_local_kv_heads, 1, self.head_dim)
+        # xq = rearrange(xq, 'b (g h l d) -> 1 b h g (d l)', g=heads_per_group, h=self.n_local_kv_heads, d=self.head_dim // 2, l=2)
+        # xk = rearrange(xk, 'b (g l d) -> 1 b g 1 (d l)', g=self.n_local_kv_heads, d=self.head_dim // 2)
+        xv = xv.view(1, xv.shape[0], self.n_local_kv_heads, 1, self.head_dim)
+        cache_k, cache_v = cache
+
+        # Maxwell port: replace xformers rope_padded + fmha (both triton/bf16-deps)
+        # with pure-pytorch ops that handle their 5D GQA layout.
+        # Input shapes:
+        #   xq: [1, T_total, n_kv_heads, heads_per_group, head_dim]
+        #   xk: [1, T_total, n_kv_heads, 1, head_dim]
+        #   xv: [1, T_total, n_kv_heads, 1, head_dim]
+        #   cache_k, cache_v: [1, max_kv_len, n_kv_heads, 1, head_dim]
+        # attn_bias is xformers BlockDiagonalCausal — gives q_seqinfo + k_seqinfo
+        # with offsets/seqlens for the prefill+decode mixed batch.
+
+        # --- RoPE: apply position-dependent rotations to xq and xk ---
+        # IMPORTANT: Microsoft's BitNet uses HF Llama's RoPE convention
+        # (half-split: rotate first-half vs second-half), NOT the complex-view
+        # pair-interleave style. Using the wrong style gives the model garbage
+        # position info and it just repeats the same token.
+        _bsz_q, _T, _nkvh, _hpg, _D = xq.shape
+        q_offsets = attn_bias.q_seqinfo.seqstart_py
+        k_offsets = attn_bias.k_seqinfo.seqstart_py
+        k_seqlens = attn_bias.k_seqinfo.seqlen_py
+        max_k = int(max(k_seqlens)) if k_seqlens else _T
+        half_d = _D // 2
+        device = xq.device
+        inv_freq = 1.0 / (self.rope_theta ** (torch.arange(0, _D, 2, device=device).float() / _D))
+        t_idx = torch.arange(max_k, device=device).float()
+        f = torch.outer(t_idx, inv_freq)               # [max_k, half_d]
+        # Expand to [max_k, _D] by duplicating: cos/sin same for both halves
+        cos_all = torch.cat([f.cos(), f.cos()], dim=-1)   # [max_k, _D]
+        sin_all = torch.cat([f.sin(), f.sin()], dim=-1)   # [max_k, _D]
+
+        def _rope_apply(x, base_positions):
+            # x: [1, T, n_kv_heads, group, head_dim]
+            cos = cos_all[base_positions].view(1, base_positions.shape[0], 1, 1, _D).to(x.dtype)
+            sin = sin_all[base_positions].view(1, base_positions.shape[0], 1, 1, _D).to(x.dtype)
+            # HF Llama rotate_half: [x1, x2] = chunk(x, 2, -1); rotated = [-x2, x1]
+            x1 = x[..., :half_d]
+            x2 = x[..., half_d:]
+            rotated = torch.cat([-x2, x1], dim=-1)
+            return x * cos + rotated * sin
+
+        # Position vector for RoPE: the i-th query attends to the FIRST k_seqlen
+        # keys, but its ROPE position is k_seqlen - q_seqlen + j (last q_seqlen
+        # positions of the kv context). For prefill (q=T, k=T): positions 0..T-1.
+        # For decode (q=1, k=L): position L-1. The previous code used k_offsets
+        # (cumsum of k_seqlens) which is always 0 for a 1-batch case — that
+        # always rotated the decode query at position 0, breaking generation.
+        # q_seqlens not exposed directly; derive from cumulative starts
+        n_batch = len(q_offsets) - 1
+        positions = torch.empty(_T, dtype=torch.long, device=device)
+        for i in range(n_batch):
+            q_st = int(q_offsets[i])
+            q_en = int(q_offsets[i+1])
+            kl = int(k_seqlens[i])
+            ql = q_en - q_st
+            base = kl - ql  # rope position of first query in this batch
+            positions[q_st:q_en] = torch.arange(base, base + ql, device=device)
+
+        # Apply RoPE: positions is shape [T]. Expand for broadcasting over heads.
+        xq_rot = _rope_apply(xq, positions)
+        xk_rot = _rope_apply(xk, positions)
+
+        # Write rotated xk/xv into cache. Cache is allocated with shape
+        # [1, max_kv_len, n_kv_heads, 1, head_dim] then .expand() to broadcast
+        # the singleton dim → heads_per_group. Writing to the expanded view is
+        # a no-op (or worse). Write to the singleton slice [..., 0:1, ...]
+        # which IS the underlying storage; the expand broadcasts from there.
+        # xk_rot shape: [1, T, n_kv_heads, 1, head_dim]
+        if cache_k.shape[3] == _hpg and cache_k.stride()[3] == 0:
+            # Expanded view — write to the singleton storage slot
+            cache_k_base = cache_k[:, :, :, 0:1, :]
+            cache_v_base = cache_v[:, :, :, 0:1, :]
+            cache_k_base[0, positions] = xk_rot[0]
+            cache_v_base[0, positions] = xv[0]
+        elif cache_k.shape[3] == _hpg:
+            # Real per-group storage — replicate
+            cache_k[0, positions] = xk_rot[0].expand(-1, -1, _hpg, -1)
+            cache_v[0, positions] = xv[0].expand(-1, -1, _hpg, -1)
+        else:
+            cache_k[0, positions] = xk_rot[0]
+            cache_v[0, positions] = xv[0]
+
+        # --- Attention with KV cache ---
+        n_heads = _nkvh * _hpg
+        max_kv = int(max(k_seqlens))
+        q_t = xq_rot.reshape(1, _T, n_heads, _D).permute(0, 2, 1, 3)
+        # Reshape cache to [1, n_heads, max_kv, head_dim] based on actual dim
+        ck = cache_k[:, :max_kv]
+        cv = cache_v[:, :max_kv]
+        # ck: [1, max_kv, n_kv_heads, group_dim, head_dim] OR [1, max_kv, n_kv_heads, 1, head_dim]
+        if ck.dim() == 5:
+            # If cache has explicit group dim equal to heads_per_group, just reshape
+            grp = ck.shape[3]
+            if grp == _hpg:
+                k_t = ck.reshape(1, max_kv, _nkvh * _hpg, _D).permute(0, 2, 1, 3)
+                v_t = cv.reshape(1, max_kv, _nkvh * _hpg, _D).permute(0, 2, 1, 3)
+            else:
+                k_t = ck.squeeze(3).permute(0, 2, 1, 3)  # [1, n_kv_heads, max_kv, head_dim]
+                v_t = cv.squeeze(3).permute(0, 2, 1, 3)
+                if _hpg > 1:
+                    k_t = k_t.repeat_interleave(_hpg, dim=1)
+                    v_t = v_t.repeat_interleave(_hpg, dim=1)
+        else:
+            k_t = ck.permute(0, 2, 1, 3)
+            v_t = cv.permute(0, 2, 1, 3)
+            if _hpg > 1:
+                k_t = k_t.repeat_interleave(_hpg, dim=1)
+                v_t = v_t.repeat_interleave(_hpg, dim=1)
+        # Causal mask: q at positions[i] attends to k[0..positions[i]]
+        # Build [T, max_kv] mask
+        causal_mask = torch.arange(max_kv, device=device).unsqueeze(0) <= positions.unsqueeze(1)
+        # SDPA expects [B, H, Tq, Tk] mask; broadcast over B,H
+        attn_mask = causal_mask.view(1, 1, _T, max_kv)
+        # Use fp32 SDPA for stability
+        output = F.scaled_dot_product_attention(
+            q_t.float(), k_t.float(), v_t.float(), attn_mask=attn_mask
+        ).to(xq.dtype)
+        # [1, n_heads, T, head_dim] → [T, n_heads * head_dim]
+        output = output.permute(0, 2, 1, 3).reshape(_T, n_heads * _D)
+
+        output = output.reshape(output_shape)
+        output = self.attn_sub_norm(output)
+        output = self.wo(output)
+
+        return output
+
+# @torch.compile  # Maxwell: triton needs Volta+, run eager
+def squared_relu(x: torch.Tensor) -> torch.Tensor:
+    return F.relu(x) ** 2
+
+class FeedForward(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        norm_eps: float,
+        use_kernel: bool,
+    ):
+        super().__init__()
+
+        Linear = BitLinearKernel if use_kernel else BitLinear
+
+        self.w13 = Linear(
+            dim,
+            2 * hidden_dim,
+            bias=False,
+        )
+        self.w2 = Linear(
+            hidden_dim,
+            dim,
+            bias=False,
+        )
+        self.ffn_sub_norm = RMSNorm(hidden_dim, norm_eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x13 = self.w13(x)
+        x1, x3 = x13.chunk(2, -1)
+        # Maxwell port: squared_relu(x1) * x3 can reach ~1e9 — way past fp16
+        # (max 65504) AND past bf16 storage but within fp32 dynamic range. Stay
+        # in fp32 through the norm; the RMS division brings magnitudes back to
+        # O(1) before we cast back to fp16 for the next BitLinear.
+        prod_f32 = (F.relu(x1.float()) ** 2) * x3.float()
+        # Inline fp32 RMSNorm (avoids fp16 conversion before division)
+        var = prod_f32.pow(2).mean(-1, keepdim=True)
+        inner_f32 = prod_f32 * torch.rsqrt(var + self.ffn_sub_norm.eps)
+        inner = (inner_f32 * self.ffn_sub_norm.weight.float()).to(x1.dtype)
+        output = self.w2(inner)
+        return output
+
+
+class TransformerBlock(nn.Module):
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+
+        assert args.dim % args.n_heads == 0
+        head_dim = args.dim // args.n_heads
+        if args.n_kv_heads is not None:
+            n_kv_heads = args.n_kv_heads
+        else:
+            n_kv_heads = args.n_heads
+
+        assert args.n_heads % n_kv_heads == 0
+
+        self.attention = Attention(
+            dim=args.dim,
+            head_dim=head_dim,
+            n_heads=args.n_heads,
+            n_kv_heads=n_kv_heads,
+            rope_theta=args.rope_theta,
+            norm_eps=args.norm_eps,
+            use_kernel=args.use_kernel,
+        )
+        self.feed_forward = FeedForward(
+            dim=args.dim,
+            hidden_dim=args.ffn_dim,
+            norm_eps=args.norm_eps,
+            use_kernel=args.use_kernel,
+        )
+        self.attention_norm = RMSNorm(args.dim, eps=args.norm_eps)
+        self.ffn_norm = RMSNorm(args.dim, eps=args.norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cache: LayerCache,
+        attn_bias: AttnBias,
+    ) -> torch.Tensor:
+        # Maxwell port: residual fp32 + norm fp32. Casting fp32 → fp16 BEFORE
+        # the norm overflows when residual grows past 65504. Norm IN fp32
+        # produces O(1) output safe to cast for BitLinear input.
+        x_f32 = x.float() if x.dtype != torch.float32 else x
+
+        def _rms_fp32_out_fp16(t_f32, weight_t, eps):
+            var = t_f32.pow(2).mean(-1, keepdim=True)
+            normed = t_f32 * torch.rsqrt(var + eps)
+            return (normed * weight_t.float()).to(torch.float16)
+
+        attn_in = _rms_fp32_out_fp16(x_f32, self.attention_norm.weight, self.attention_norm.eps)
+        attn_out = self.attention.forward(attn_in, cache, attn_bias).float()
+        h_f32 = x_f32 + attn_out
+
+        ffn_in = _rms_fp32_out_fp16(h_f32, self.ffn_norm.weight, self.ffn_norm.eps)
+        ffn_out = self.feed_forward(ffn_in).float()
+        return h_f32 + ffn_out
+
+
+class Transformer(nn.Module):
+    def __init__(self, args: ModelArgs):
+        super().__init__()
+        assert args.vocab_size > 0
+
+        self.tok_embeddings = nn.Embedding(
+            num_embeddings=args.vocab_size,
+            embedding_dim=args.dim,
+        )
+
+        self.layers = nn.ModuleList()
+        for _ in range(args.n_layers):
+            self.layers.append(TransformerBlock(args))
+
+        self.norm = RMSNorm(args.dim, eps=args.norm_eps)
+
+        self.output = nn.Linear(
+            args.dim,
+            args.vocab_size,
+            bias=False,
+        )
+
+    @torch.no_grad()
+    def forward_with_attn_bias(
+        self,
+        token_values: torch.Tensor,
+        attn_bias: AttnBias,
+        cache: list[LayerCache],
+    ) -> torch.Tensor:
+        h = self.tok_embeddings(token_values)
+
+        for i, layer in enumerate(self.layers):
+            h = layer(h, cache[i], attn_bias)
+
+        # h is fp32 residual; final norm in fp32 to avoid overflow, output in fp16
+        if h.dtype != torch.float32:
+            h = h.float()
+        var = h.pow(2).mean(-1, keepdim=True)
+        normed = h * torch.rsqrt(var + self.norm.eps)
+        h_norm_fp16 = (normed * self.norm.weight.float()).to(torch.float16)
+        logits = self.output(h_norm_fp16)
+        return logits.float()
+
+    def forward(
+        self,
+        token_values: torch.Tensor,
+        token_lengths: torch.Tensor,
+        start_pos: torch.Tensor,
+        cache: list[LayerCache],
+        kv_padding: int,
+    ) -> torch.Tensor:
+        attn_bias = AttnBias.from_seqlens(
+            q_seqlen=token_lengths.tolist(),
+            kv_seqlen=(start_pos + token_lengths).tolist(),
+            kv_padding=kv_padding,
+        )
+        return self.forward_with_attn_bias(token_values, attn_bias, cache)
+
+
+def make_cache(
+    args: ModelArgs,
+    length: int,
+    device: Optional[Union[str, torch.device]] = None,
+    n_layers: Optional[int] = None,
+    dtype: Optional[torch.dtype] = None,
+) -> list[LayerCache]:
+    """
+    Allocate a cache to be used with the Transformer module.
+
+    Args:
+        args (ModelArgs): the model configuration.
+        length (int): per layer cache size.
+            It is usually budgeted as ``max_batch * max_seq``
+        device (torch.device, optional): the device on which
+            the cache should be allocated.
+        n_layers (int, optional): the number of layers to
+            allocate a cache for (defaults to the model
+            settings).
+        dtype (torch.dtype, optional): the dtype to use for
+            cache entries (defaults to the default dtype).
+
+    Returns:
+        The cache object to pass to ``Tranformer.forward``.
+    """
+
+    head_dim = args.dim // args.n_heads
+    n_kv_heads = args.n_kv_heads
+    if n_kv_heads is None:
+        n_kv_heads = args.n_heads
+    n_local_kv_heads = n_kv_heads
+
+    if n_layers is None:
+        n_layers = args.n_layers
+
+    shape = (1, length, n_local_kv_heads, 1, head_dim)
+    heads_per_group = args.n_heads // n_kv_heads
+    expansion = (-1, -1, -1, heads_per_group, -1)
+    return [
+        (
+            torch.zeros(shape, device=device, dtype=dtype).expand(expansion),
+            torch.zeros(shape, device=device, dtype=dtype).expand(expansion),
+        )
+        for _ in range(n_layers)
+    ]
+
+
+def cache_prefix(cache: list[LayerCache], length: int) -> list[LayerCache]:
+    """
+    Take a prefix view of a larger cache.
+
+    The original cache object remains of identical size and valid
+    after the shrinked alias has been used. This function is useful
+    when a cache was allocated for a larger batch size than what is
+    necessary.
+
+    Args:
+        cache: the cache to take a view in.
+        length (int): the desired length
+
+    Returns:
+        A view in the input cache object.
+    """
+
+    if len(cache) > 0:
+        assert cache[0][0].shape[1] >= length
+
+    return [(ck[:, :length], cv[:, :length]) for ck, cv in cache]
