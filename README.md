@@ -4,6 +4,8 @@
 
 Hardware that Microsoft, NVIDIA, and PyTorch all marked obsolete, doing what they said it couldn't.
 
+> **Fine-tuning, too:** [**TRAINING.md**](TRAINING.md) — a reproducible recipe for training 1-bit BitNet LoRA specialists on a single M40 (~5.6 GB, ~20 min each), plus the non-obvious footguns (the EOS-masking bug, why loss lies, rank/lr that actually learns) that make it produce word-salad if you get them wrong.
+
 ## What this is
 
 Microsoft's [bitnet.cpp](https://github.com/microsoft/BitNet) ships with a CUDA inference path for BitNet-b1.58-2B-4T that only compiles for compute capability 8.0 (Ampere / A100). The kernel uses three intrinsics introduced after Maxwell:
